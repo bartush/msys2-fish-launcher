@@ -22,8 +22,7 @@ static HICON g_hicon = NULL;    // tray icon, loaded from resources
 static HWND g_term = NULL;      // terminal (mintty) window
 static HWINEVENTHOOK g_title_hook = NULL; // WinEvent hook: tooltip sync on title change
 static HANDLE g_job = NULL;     // job object: kills entire process tree
-static int g_tray_mode = 0;    // minimize-to-tray mode (checkbox in tray menu)
-static int g_start_tray = 0;   // start minimized to tray (-tray flag)
+static int g_tray_mode = 0;    // minimize-to-tray mode (checkbox / -tray flag)
 static NOTIFYICONDATAW g_nid;
 
 static void ShowError(const wchar_t* desc, const wchar_t* err, const long code)
@@ -262,56 +261,56 @@ static void RegisterAppUserModel(const wchar_t* aumid)
     RegCloseKey(hkey);
 }
 
-// Parse command-line arguments to select the MSYS2 subsystem.
-// Usage: -msystem NAME where NAME is one of:
-//   MSYS, MINGW32, MINGW64, UCRT64, CLANG64, CLANGARM64
-// Default (no -msystem): UCRT64
-// Returns NULL if -msystem was given an unknown value.
-static const wchar_t* ParseSubsystem(int argc, wchar_t* argv[])
+// Parse all command-line arguments in a single pass.
+//   -msystem NAME   subsystem: MSYS, MINGW32, MINGW64, UCRT64 (default),
+//                   CLANG64, CLANGARM64; unknown value -> NULL
+//   -c CMD          one-shot fish command (must be quoted so it arrives as
+//                   a single argv entry); *fishcmd_out stays NULL if absent
+//   -tray           start the terminal minimized to the tray
+// Returns NULL on error (unknown subsystem, missing flag value).
+static const wchar_t* ParseArgs(int argc, wchar_t* argv[],
+                                const wchar_t** fishcmd_out)
 {
-    for (int i = 1; i < argc - 1; i++)
+    const wchar_t* msystem = L"UCRT64";
+    *fishcmd_out = NULL;
+    for (int i = 1; i < argc; i++)
     {
 	if (wcscmp(argv[i], L"-msystem") == 0)
 	{
-		const wchar_t* name = argv[i + 1];
-		if (wcscmp(name, L"MSYS") == 0) return L"MSYS";
-		if (wcscmp(name, L"MINGW32") == 0) return L"MINGW32";
-		if (wcscmp(name, L"MINGW64") == 0) return L"MINGW64";
-		if (wcscmp(name, L"UCRT64") == 0) return L"UCRT64";
-		if (wcscmp(name, L"CLANG64") == 0) return L"CLANG64";
-		if (wcscmp(name, L"CLANGARM64") == 0) return L"CLANGARM64";
-		wchar_t msg[128];
-		swprintf(msg, ARRAYSIZE(msg), L"Unknown MSYS2 subsystem: %ls", name);
-		ShowError(L"Invalid -msystem value", msg, 0);
-		return NULL;
+		const wchar_t* name;
+		if (i + 1 >= argc)
+		{
+			ShowError(L"Invalid -msystem value", L"missing subsystem name", 0);
+			return NULL;
+		}
+		name = argv[++i];
+		if (wcscmp(name, L"MSYS") == 0) msystem = L"MSYS";
+		else if (wcscmp(name, L"MINGW32") == 0) msystem = L"MINGW32";
+		else if (wcscmp(name, L"MINGW64") == 0) msystem = L"MINGW64";
+		else if (wcscmp(name, L"UCRT64") == 0) msystem = L"UCRT64";
+		else if (wcscmp(name, L"CLANG64") == 0) msystem = L"CLANG64";
+		else if (wcscmp(name, L"CLANGARM64") == 0) msystem = L"CLANGARM64";
+		else
+		{
+			wchar_t msg[128];
+			swprintf(msg, ARRAYSIZE(msg), L"Unknown MSYS2 subsystem: %ls", name);
+			ShowError(L"Invalid -msystem value", msg, 0);
+			return NULL;
+		}
 	}
-    }
-    return L"UCRT64";
-}
-
-// Look for the -c flag and return the next argument as the fish command.
-// The command must be quoted so it arrives as a single argv entry:
-//   msys2-fish-launcher.exe -msystem UCRT64 -c 'cd /d/projects && git status'
-// Returns a pointer into argv (no copy), or NULL if -c was not given.
-static const wchar_t* ParseFishCommand(int argc, wchar_t* argv[])
-{
-    for (int i = 1; i < argc - 1; i++)
-    {
-	if (wcscmp(argv[i], L"-c") == 0)
-	    return argv[i + 1];
-    }
-    return NULL;
-}
-
-// Check for the -tray flag: start the terminal minimized to the tray.
-static void ParseTrayFlag(int argc, wchar_t* argv[])
-{
-    for (int i = 1; i < argc; i++)
-	if (wcscmp(argv[i], L"-tray") == 0)
+	else if (wcscmp(argv[i], L"-c") == 0)
 	{
-	    g_start_tray = 1;
-	    g_tray_mode = 1;
+		if (i + 1 >= argc)
+		{
+			ShowError(L"Invalid -c value", L"missing command", 0);
+			return NULL;
+		}
+		*fishcmd_out = argv[++i];
 	}
+	else if (wcscmp(argv[i], L"-tray") == 0)
+	    g_tray_mode = 1;
+    }
+    return msystem;
 }
 
 // Escape a string for safe inclusion inside a shell single-quoted string.
@@ -350,12 +349,11 @@ static wchar_t* EscapeForSingleQuotes(const wchar_t* src)
 
 int wmain(int argc, wchar_t* argv[])
 {
-    // Select the MSYS2 subsystem from the command line (default UCRT64)
-    const wchar_t* msystem = ParseSubsystem(argc, argv);
+    // Parse all command-line arguments (default subsystem: UCRT64)
+    const wchar_t* fishcmd = NULL;
+    const wchar_t* msystem = ParseArgs(argc, argv, &fishcmd);
     if (msystem == NULL)
 	return __LINE__;
-
-    ParseTrayFlag(argc, argv);
 
     // Build the fish start command: plain "fish" (interactive) or
     // "fish -c '<cmd>'" (run command, then exit). The command is embedded
@@ -363,7 +361,6 @@ int wmain(int argc, wchar_t* argv[])
     // survives the sh layers intact.
     wchar_t start_app_buf[4096] = L"fish";
     {
-	const wchar_t* fishcmd = ParseFishCommand(argc, argv);
 	if (fishcmd != NULL)
 	{
 		wchar_t* escaped = EscapeForSingleQuotes(fishcmd);
@@ -603,7 +600,7 @@ int wmain(int argc, wchar_t* argv[])
                 // the minimize-to-tray checkbox, Show and Close terminal
                 TrayUpdateTooltip();
                 TrayShow();
-                if (g_start_tray)
+                if (g_tray_mode)
                     ShowWindow(g_term, SW_HIDE);
             }
             else if (WaitForSingleObject(child.hProcess, 0) == WAIT_OBJECT_0)
